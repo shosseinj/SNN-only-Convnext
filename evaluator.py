@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Evaluate a trained pure discrete-time TTFS SNN checkpoint."""
 from __future__ import annotations
-import argparse, json, time
+import argparse, inspect, json, time
 from pathlib import Path
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 from torchvision import datasets, transforms
 
-from models.discrete_ttfs_convnext import build_discrete_ttfs_convnext
+from models import discrete_ttfs_convnext as legacy
+from models import discrete_ttfs_convnext_design_b_gelu as current
 from experiment_utils import atomic_json_dump, count_parameters, model_size_mb
 from test.reproducibility import seed_everything, seed_worker
 
@@ -46,19 +47,24 @@ def dense_ops_hooks(model):
     return totals,handles
 
 
+def restore(cfg, state):
+    """Match the trainer variant, retaining support for older checkpoints."""
+    module = current if "surrogate_grad_clip" in cfg else legacy
+    params = inspect.signature(module.DiscreteTTFSConvNeXt).parameters
+    kwargs = {k: v for k, v in cfg.items() if k in params and k not in ("depths", "dims")}
+    model = module.build_discrete_ttfs_convnext(model_size=cfg.get("model_size", "tiny"), **kwargs)
+    model.load_state_dict(state, strict=True)
+    return model
+
+
 def main(args):
-    ckpt=torch.load(args.checkpoint,map_location="cpu",weights_only=False)
+    ckpt=torch.load(args.checkpoint,map_location="cpu",weights_only=True)
     cfg=ckpt.get("config",{})
     if args.config:
         cfg.update(json.load(open(args.config,encoding="utf-8")))
     seed=int(cfg.get("seed",42)); gen=seed_everything(seed)
     device=torch.device(args.device if args.device.startswith("cuda") and torch.cuda.is_available() else "cpu")
-    model=build_discrete_ttfs_convnext(model_size=cfg.get("model_size","tiny"),in_chans=3,
-      num_classes=int(cfg.get("num_classes",10)),time_steps=int(cfg.get("time_steps",5)),
-      threshold=float(cfg.get("threshold",1.0)),learnable_delay=bool(cfg.get("learnable_delay",True)),
-      init_delay=float(cfg.get("init_delay",0.0)),force_positive_weights=bool(cfg.get("force_positive_weights",True))).to(device)
-    missing,unexpected=model.load_state_dict(ckpt["model"],strict=False)
-    if missing or unexpected: raise RuntimeError(f"checkpoint mismatch: missing={missing}, unexpected={unexpected}")
+    model = restore(cfg, ckpt["model"]).to(device)
     model.eval()
     tf=transforms.ToTensor()
     if args.synthetic_data: ds=datasets.FakeData(size=32,image_size=(3,32,32),num_classes=10,transform=tf)
@@ -68,7 +74,6 @@ def main(args):
     criterion=nn.CrossEntropyLoss()
     trainable,total_params=count_parameters(model)
     correct=total=0; loss_sum=spikes=synops=0.0; elapsed=0.0
-    spike_by_t=[0.0]*model.time_steps; synops_by_t=[0.0]*model.time_steps
     dense_macs=0.0
     if device.type=="cuda": torch.cuda.reset_peak_memory_stats(device)
     with torch.no_grad():
@@ -83,11 +88,11 @@ def main(args):
             for h in handles: h.remove()
             dense_macs += op["macs"]
             n=y.numel(); total+=n; loss_sum+=criterion(logits,y).item()*n
-            correct+=(logits.argmax(1)==y).sum().item(); spikes+=st["total_spikes"]; synops+=st["total_synops_estimate"]
-            for i,v in enumerate(st["spike_count_per_timestep"]): spike_by_t[i]+=float(v)
-            for i,v in enumerate(st["synops_per_timestep_estimate"]): synops_by_t[i]+=float(v)
+            correct+=(logits.argmax(1)==y).sum().item(); spikes+=st["global_hidden_spikes"]; synops+=st["total_synops_estimate"]
     peak=(torch.cuda.max_memory_allocated(device)/(1024**2)) if device.type=="cuda" else None
-    delays=torch.cat([m.values().detach().cpu().flatten() for m in model.modules() if hasattr(m,"values") and callable(m.values)])
+    delay_parts = [m.values().detach().cpu().flatten() for m in model.modules()
+                   if isinstance(m, (legacy.LearnableDelay, current.LearnableDelay))]
+    delays = torch.cat(delay_parts) if delay_parts else torch.empty(0)
     # Effective positive weights are ReLU(raw); evaluate all synaptic tensors because this new model constrains all of them.
     eff=[]
     for m in model.modules():
@@ -96,12 +101,12 @@ def main(args):
     result={
       "experiment_name":cfg.get("experiment_name",Path(args.checkpoint).parent.name),"status":"completed",
       "dataset":"FakeData" if args.synthetic_data else "CIFAR-10","seed":seed,
-      "temporal_model_type":"DISCRETE_TIME_TTFS_SNN","time_steps":model.time_steps,"maximum_spikes_per_neuron":1,
-      "residual_fusion":"earliest_spike_or","prediction_rule":"argmax_on_differentiable_first_spike_score",
+      "temporal_model_type":getattr(model, "temporal_model_type", "DISCRETE_TIME_TTFS_SNN"),"time_steps":model.time_steps,"maximum_spikes_per_neuron":1,
+      "residual":cfg.get("residual", True), "prediction_rule":model.readout_mode,
       "checkpoint_epoch":ckpt.get("epoch"),"test_samples":total,"test_loss":loss_sum/max(total,1),"test_accuracy":100*correct/max(total,1),
-      "spikes_per_sample":spikes/max(total,1),"spike_count_per_timestep_per_sample":[v/max(total,1) for v in spike_by_t],
-      "synops_per_sample_estimate":synops/max(total,1),"synops_per_timestep_per_sample_estimate":[v/max(total,1) for v in synops_by_t],
-      "synops_status":"approximate_event_fanout","trainable_parameters":trainable,"total_parameters":total_params,
+      "spikes_per_sample":spikes/max(total,1),"spike_count_per_timestep_per_sample":None,
+      "synops_per_sample_estimate":synops/max(total,1),"synops_per_timestep_per_sample_estimate":None,
+      "spike_scope":"hidden neurons", "synops_status":"approximate_event_fanout","trainable_parameters":trainable,"total_parameters":total_params,
       "model_size_mb":model_size_mb(model),"dense_macs_per_sample":dense_macs/max(total,1),
       "dense_flops_per_sample_estimate":2*dense_macs/max(total,1),"flops_definition":"2 FLOPs per multiply-accumulate; includes all T-step calls",
       "inference_time_seconds":elapsed,"inference_ms_per_sample":1000*elapsed/max(total,1),"peak_gpu_memory_mb":peak,

@@ -1,67 +1,41 @@
-# Pure Discrete-Time TTFS Spiking ConvNeXt
+# Time-to-first-spike ConvNeXt
 
-This repository studies a fully discrete-time, first-spike-only version of a ConvNeXt-style network. It was created to separate a pure spiking implementation from earlier hybrid experiments and to make temporal behavior, spike activity, and computational proxies directly measurable.
+[Training model](models/discrete_ttfs_convnext_design_b_gelu.py) · [Evaluator](evaluator.py) · [Checkpoint tests](test/test_checkpoint_metrics.py) · [Related paper](https://doi.org/10.1016/j.mlwa.2026.101008)
 
-## Model Definition
+The experiments here explore what changes when each spiking neuron can fire at most once in a discrete window. These are follow-up implementations. The paper describes the earlier architecture.
 
-The pure TTFS model uses:
+## Which implementation should I use?
 
-- explicit simulation over `T` discrete timesteps;
-- latency-coded input spikes with at most one input spike per pixel;
-- first-spike-only neurons after stem, downsampling, depthwise, pointwise, and classifier synaptic operations;
-- event-space residual fusion based on the earliest valid spike;
-- optional learnable per-channel temporal delays;
-- differentiable output scores derived from class-output spike times.
+| Entry point | Spike placement |
+| --- | --- |
+| [Current trainer](trainer.py) | The internal ConvNeXt path uses continuous activations with GELU. A first-spike neuron converts each block output to events. |
+| [Layer-wise variant](models/discrete_ttfs_convnext.py) | The convolution and pointwise stages have their own spiking populations. |
 
-The no-spike sentinel is `T`, while valid spike times are `0 ... T-1`.
+The default readout weights early spikes more heavily, pools the final features and applies a linear classifier. The alternative `ttfs` readout ranks class spikes by time. A silent neuron has timestamp T.
 
-## Purpose
+## CPU replication check
 
-The repository is intended for controlled experiments on the trade-off between classification performance and event-driven computation. It keeps the historical hybrid model separately while providing a dedicated pure-SNN path.
-
-## Evaluation
-
-`evaluator.py` reports prediction metrics together with temporal and efficiency-oriented measurements, including spike counts by timestep, approximate event-fanout SynOps, parameter counts, dense MAC/FLOP estimates, learned delays, inference latency, and peak GPU memory where available.
-
-Approximate SynOps are a software-side proxy and are not presented as direct hardware energy measurements.
-
-## Quick Smoke Test
+Use Python 3.12 in a clean environment. This small run checks the training and evaluation path on synthetic images. Its accuracy has no scientific interpretation.
 
 ```bash
+python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+python -m pip install numpy
+python -m unittest -v test.test_checkpoint_metrics
 python trainer.py --model_size nano --synthetic_data --dry_run \
   --batch_size 2 --max_train_batches 2 --max_val_batches 2 \
   --num_workers 0 --output_dir ./results/smoke_test
+python evaluator.py --checkpoint ./results/smoke_test/best_checkpoint.pth \
+  --device cpu --synthetic_data --batch_size 2 --max_batches 1 --num_workers 0
 ```
 
-## Main Files
+## Interpreting the metrics
 
-- `models/discrete_ttfs_convnext.py` — pure TTFS model
-- `trainer.py` — training entry point
-- `evaluator.py` — quantitative evaluation
-- `evaluate_sparsity_synops.py` — spike/SynOps analysis
-- `BASELINE_AUDIT.md` — baseline audit
-- `PURE_SNN_TTFS_README.md` — detailed implementation notes
+The evaluator restores the trainer configuration and checks the state dictionary strictly. The current trainer stores `surrogate_grad_clip` in its configuration. The evaluator uses that marker to distinguish the GELU family from legacy layer-wise checkpoints. Other experimental variants require their own loader.
 
-## Reproducibility
+The model reports aggregate hidden spikes and a fan-out estimate of synaptic operations. Missing per-timestep totals remain null. Timing includes statistics collection and hooks. Energy requires an independent hardware measurement.
 
-Experiment configuration, model size, number of timesteps, thresholds, delay settings, optimizer parameters, seed, and output path are explicitly controlled from the command line so that individual runs can be reproduced and compared.
+See also the [hourly forecasting experiment](https://github.com/shosseinj/probabilistic-load-forecasting/tree/main/spiking) for a separate recurrent spiking model with continuous baselines.
 
-## Upstream Attribution
+## Upstream attribution
 
-The training utilities and ConvNeXt baseline files retain code and copyright notices from Meta's [ConvNeXt](https://github.com/facebookresearch/ConvNeXt) implementation. The discrete TTFS model and related experiments extend that baseline; this repository is not an original implementation of the ConvNeXt backbone.
-
-
-## Installation
-
-The repository does not contain a pinned dependency file. Create an environment with a PyTorch build suitable for the target hardware, then install the training dependencies used by the scripts:
-
-```bash
-python -m venv .venv
-source .venv/bin/activate
-python -m pip install torch torchvision timm numpy
-python trainer.py --help
-```
-
-## Working with the Repository
-
-Use `trainer.py` for the discrete TTFS path and `trainer_ann_convnext_relu.py` for the ANN reference. Start with the synthetic smoke test above before configuring CIFAR data or long runs. Evaluation utilities write metrics and computational proxies to the selected output directory; keep the configuration and seed with every reported result. Additional report tooling is located at `test/reporter.py`.
+The training utilities and backbone draw on Meta’s [ConvNeXt](https://github.com/facebookresearch/ConvNeXt). The modifications focus on temporal coding, spike propagation and evaluation.
