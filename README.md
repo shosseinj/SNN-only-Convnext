@@ -4,7 +4,7 @@
 
 The experiments here explore what changes when each spiking neuron can fire at most once in a discrete window. These are follow-up implementations. The paper describes the earlier architecture.
 
-## Which implementation should I use?
+## Spike placement
 
 | Entry point | Spike placement |
 | --- | --- |
@@ -12,6 +12,8 @@ The experiments here explore what changes when each spiking neuron can fire at m
 | [Layer-wise variant](models/discrete_ttfs_convnext.py) | The convolution and pointwise stages have their own spiking populations. |
 
 The default readout weights early spikes more heavily, pools the final features and applies a linear classifier. The alternative `ttfs` readout ranks class spikes by time. A silent neuron has timestamp T.
+
+The [integrator tests](test/test_spike_integrator.py) check how the classifier combines events. The [checkpoint tests](test/test_checkpoint_metrics.py) cover the metrics restored for evaluation. For a continuous-time comparison, see the [CIFAR-10 ablation notes](https://github.com/shosseinj/ConvNeXt/blob/main/TTFS_CIFAR10_ABLATION_SUMMARY.md).
 
 ## CPU replication check
 
